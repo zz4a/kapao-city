@@ -1,69 +1,44 @@
 import "server-only";
-import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
+import { SignJWT, jwtVerify } from "jose";
+import { env } from "@/lib/env";
+import type { AdminRole } from "@/db/schema";
 
-export interface AdminSessionPayload {
-  sub: string;
-  email: string;
-  name: string;
-  role: "super_admin" | "admin";
-}
+const MAX_AGE_SEC = 60 * 60 * 12;
 
-function getSecretKey(): Uint8Array {
-  const secret = process.env.AUTH_SECRET;
-  if (!secret || secret.length < 32) {
-    throw new Error("AUTH_SECRET tidak valid atau terlalu pendek.");
-  }
-  return new TextEncoder().encode(secret);
-}
+export type SessionPayload = { sub: string; role: AdminRole };
 
-export function getSessionCookieName(): string {
-  return process.env.ADMIN_SESSION_COOKIE || "kapao_admin_session";
-}
+const key = () => new TextEncoder().encode(env().AUTH_SECRET);
 
-export async function signAdminToken(payload: AdminSessionPayload): Promise<string> {
-  return new SignJWT({
-    email: payload.email,
-    name: payload.name,
-    role: payload.role,
-  })
+export async function createSession(adminId: string, role: AdminRole) {
+  const token = await new SignJWT({ role })
     .setProtectedHeader({ alg: "HS256" })
-    .setSubject(payload.sub)
+    .setSubject(adminId)
     .setIssuedAt()
-    .setExpirationTime("8h")
-    .sign(getSecretKey());
+    .setExpirationTime(`${MAX_AGE_SEC}s`)
+    .sign(key());
+
+  (await cookies()).set(env().ADMIN_SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: MAX_AGE_SEC,
+  });
 }
 
-export async function verifyAdminToken(token: string): Promise<AdminSessionPayload | null> {
+export async function readSession(): Promise<SessionPayload | null> {
+  const token = (await cookies()).get(env().ADMIN_SESSION_COOKIE)?.value;
+  if (!token) return null;
   try {
-    const { payload } = await jwtVerify(token, getSecretKey());
-    if (!payload.sub || typeof payload.email !== "string" || typeof payload.name !== "string") {
-      return null;
-    }
-    const role = payload.role === "super_admin" ? "super_admin" : "admin";
-    return {
-      sub: payload.sub,
-      email: payload.email,
-      name: payload.name,
-      role,
-    };
+    const { payload } = await jwtVerify(token, key(), { algorithms: ["HS256"] });
+    if (!payload.sub) return null;
+    return { sub: payload.sub, role: payload.role as AdminRole };
   } catch {
     return null;
   }
 }
 
-export async function setAdminSessionCookie(token: string): Promise<void> {
-  const cookieStore = await cookies();
-  cookieStore.set(getSessionCookieName(), token, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: 60 * 60 * 8,
-  });
-}
-
-export async function clearAdminSessionCookie(): Promise<void> {
-  const cookieStore = await cookies();
-  cookieStore.delete(getSessionCookieName());
+export async function destroySession() {
+  (await cookies()).delete(env().ADMIN_SESSION_COOKIE);
 }

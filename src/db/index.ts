@@ -1,21 +1,24 @@
 import "server-only";
-import dns from "node:dns";
-import net from "node:net";
 import { neon } from "@neondatabase/serverless";
 import { drizzle } from "drizzle-orm/neon-http";
 import * as schema from "./schema";
 
-dns.setDefaultResultOrder("ipv4first");
-if (typeof net.setDefaultAutoSelectFamily === "function") {
-  net.setDefaultAutoSelectFamily(false);
+type Db = ReturnType<typeof create>;
+
+function create() {
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL belum dikonfigurasi.");
+  return drizzle(neon(url), { schema });
 }
 
-const databaseUrl = process.env.DATABASE_URL;
+let instance: Db | undefined;
 
-if (!databaseUrl) {
-  throw new Error("DATABASE_URL belum dikonfigurasi pada environment variables.");
-}
+/** Koneksi dibuat saat pertama dipakai, sehingga `next build` tidak membutuhkan database. */
+export const db = new Proxy({} as Db, {
+  get(_t, prop) {
+    instance ??= create();
+    return Reflect.get(instance, prop);
+  },
+});
 
-const sql = neon(databaseUrl);
-
-export const db = drizzle(sql, { schema });
+export * from "./schema";

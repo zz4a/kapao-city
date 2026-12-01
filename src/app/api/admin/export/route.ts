@@ -1,87 +1,41 @@
-import { NextResponse, type NextRequest } from "next/server";
-import { getAdminSession } from "@/lib/auth/guard";
-import { listAllVisitorsForExport } from "@/services/visitor.service";
-import { recordAuditLog } from "@/services/audit.service";
+import { requireAdmin, AuthError } from "@/lib/auth/guard";
+import { visitorFilterSchema } from "@/lib/validations";
+import { audit } from "@/services/audit.service";
+import { exportVisitors } from "@/services/visitor.service";
+import { dayKey } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
-function escapeCsvCell(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  const str = String(value);
-  if (str.includes(",") || str.includes('"') || str.includes("\n")) {
-    return `"${str.replace(/"/g, '""')}"`;
+// Mencegah CSV/formula injection di Excel/Sheets.
+const cell = (v: unknown) => {
+  let s = v == null ? "" : v instanceof Date ? v.toISOString() : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+};
+
+export async function GET(req: Request) {
+  try {
+    const admin = await requireAdmin("admin");
+    const sp = Object.fromEntries(new URL(req.url).searchParams);
+    const f = visitorFilterSchema.partial().parse(sp);
+    const rows = await exportVisitors(f);
+    await audit(admin.id, "visitor.export", "visitor", null, { rows: rows.length, filter: f });
+
+    const head = ["Nama", "Asal", "Waktu kunjungan", "Alasan kunjungan", "Detail alasan", "Sumber informasi", "Detail sumber", "Latitude", "Longitude"];
+    const lines = rows.map((r) =>
+      [r.name, r.origin, r.visitedAt, r.purpose, r.otherPurpose, r.referral, r.otherReferral, r.latitude, r.longitude].map(cell).join(","),
+    );
+    const csv = "\uFEFF" + [head.map(cell).join(","), ...lines].join("\r\n");
+    return new Response(csv, {
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="kunjungan-kapao-${dayKey(new Date())}.csv"`,
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (e) {
+    if (e instanceof AuthError) return new Response("Unauthorized", { status: e.code === "FORBIDDEN" ? 403 : 401 });
+    console.error("[export]", e);
+    return new Response("Server error", { status: 500 });
   }
-  return str;
-}
-
-export async function GET(request: NextRequest) {
-  const session = await getAdminSession();
-  if (!session) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const { searchParams } = request.nextUrl;
-  const rows = await listAllVisitorsForExport({
-    search: searchParams.get("search") || undefined,
-    purposeId: searchParams.get("purposeId") || undefined,
-    referralId: searchParams.get("referralId") || undefined,
-    dateFrom: searchParams.get("dateFrom") || undefined,
-    dateTo: searchParams.get("dateTo") || undefined,
-  });
-
-  const headers = [
-    "ID Kunjungan",
-    "Nama Pengunjung",
-    "Asal",
-    "Alasan Kunjungan",
-    "Keterangan Alasan Lainnya",
-    "Sumber Informasi",
-    "Keterangan Sumber Lainnya",
-    "Latitude",
-    "Longitude",
-    "Akurasi Lokasi (m)",
-    "Waktu Lokasi Diambil (UTC)",
-    "Waktu Kunjungan (UTC)",
-    "Waktu Persetujuan Privasi (UTC)",
-  ];
-
-  const csvLines = [
-    headers.join(","),
-    ...rows.map((r) =>
-      [
-        r.id,
-        r.name,
-        r.origin,
-        r.visitPurposeName,
-        r.otherPurpose,
-        r.referralSourceName,
-        r.otherReferral,
-        r.latitude,
-        r.longitude,
-        r.locationAccuracy,
-        r.locationCapturedAt.toISOString(),
-        r.visitedAt.toISOString(),
-        r.consentAt.toISOString(),
-      ]
-        .map(escapeCsvCell)
-        .join(",")
-    ),
-  ];
-
-  await recordAuditLog({
-    adminId: session.sub,
-    action: "EXPORT_VISITORS_CSV",
-    entityType: "visitor",
-    metadata: { exportedRows: rows.length },
-  });
-
-  const fileDate = new Date().toISOString().slice(0, 10);
-  return new NextResponse(csvLines.join("\n"), {
-    status: 200,
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="kapao-city-visitors-${fileDate}.csv"`,
-      "Cache-Control": "no-store",
-    },
-  });
 }

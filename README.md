@@ -1,49 +1,57 @@
-# Kapao City — Digital Guestbook (Final Web Application)
+# Kapao City — Digital Guestbook
 
-Aplikasi buku tamu digital & showcase fotografi **Kapao City** yang dibangun menggunakan **Next.js App Router**, **TypeScript**, **Tailwind CSS v4**, **Drizzle ORM**, **Neon PostgreSQL**, **Cloudinary**, dan sistem animasi **GSAP + ScrollTrigger + SplitType + Lenis + Motion**.
+Next.js 15 (App Router) · TypeScript · Tailwind v4 · Drizzle + Neon PostgreSQL · Cloudinary · GSAP/ScrollTrigger/SplitType · Motion · Lenis.
+Spesifikasi lengkap: `docs/PRD.md`, panduan handoff awal: `docs/HANDOFF.md`.
 
-## Fitur Utama
+## Setup cepat
 
-### Publik (`/`)
-- **Material Design 3 × Liquid Glass × Warm Green** dengan dukungan **Dark Mode & Light Mode** bebas FOUC (`localStorage` + `prefers-color-scheme`).
-- **Hero Photo Showcase** multi-slide dengan transisi halus, fallback otomatis, dan animasi tipografi perkata (`SplitType` + `GSAP`).
-- **About & Editorial Photo Gallery** dengan Lightbox interaktif dan navigasi keyboard.
-- **Digital Guestbook Form** tanpa perlu akun:
-  - Pengambilan **Lokasi GPS Aktual** langsung melalui Browser Geolocation API (tanpa fallback IP).
-  - Pengambilan **Foto Pengunjung** melalui kamera langsung (`getUserMedia` dengan tombol ganti kamera depan/belakang) atau unggah file (`JPG`, `PNG`, `WebP`) dengan validasi MIME byte-level di server.
-  - Pilihan **Alasan Kunjungan** & **Sumber Informasi** dinamis dari database (termasuk input spesifik untuk opsi *Lainnya*).
-  - Ringkasan data & persetujuan privasi, pencegahan *double-submit*, dan *success receipt*.
+```bash
+npm install
+cp .env.example .env.local        # isi DATABASE_URL, AUTH_SECRET, CLOUDINARY_*, SEED_ADMIN_*
+npm run db:migrate                # menerapkan folder drizzle/
+npm run db:seed                   # pilihan formulir awal + superadmin dari SEED_ADMIN_*
+npm run dev                       # http://localhost:3000
+```
 
-### Administrator (`/admin/*`)
-- Autentikasi sesi tertutup berbasis `HttpOnly` JWT cookie (`jose`) + `bcryptjs` + RBAC (`super_admin` & `admin`) + rate limiting.
-- **Dashboard Overview (`/admin/dashboard`)**: KPI total/harian/mingguan/bulanan, grafik tren 14 hari, distribusi alasan kunjungan & sumber informasi, serta aktivitas terbaru.
-- **Manajemen Pengunjung (`/admin/visitors` & `/admin/visitors/[id]`)**: Pagination server-side, pencarian nama, filter tanggal/alasan/sumber, ekspor CSV (`/api/admin/export`), pratinjau foto privat melalui endpoint terproteksi (`/api/admin/visitors/[id]/photo`), tautan koordinat Google Maps & OpenStreetMap, serta edit/hapus rekaman.
-- **Manajemen Galeri (`/admin/gallery`)**: Unggah gambar ke Cloudinary atau gunakan URL/aset lokal, atur urutan tampil, toggle Hero Showcase & visibilitas.
-- **Manajemen Konten (`/admin/content`)**: Ubah seluruh teks landing page secara langsung dari dashboard.
-- **Pengaturan & Taksonomi (`/admin/settings`)**: Konfigurasi tema default, batas ukuran foto, kebijakan retensi, serta kelola kategori alasan kunjungan dan sumber informasi.
-- **Manajemen Admin & Audit Log (`/admin/users`)**: Kelola akun pengelola dan pantau log aktivitas sensitif.
+- `AUTH_SECRET`: `openssl rand -base64 32`
+- Password seed minimal 12 karakter; placeholder ditolak. Hapus `SEED_ADMIN_PASSWORD` dari env setelah seed.
+- Login admin: `/admin/login`. Tidak ada pendaftaran publik.
 
-## Cara Menjalankan Secara Lokal
+## Deploy ke Vercel
 
-1. **Install dependency**
-   ```bash
-   npm install
-   ```
+1. Push ke Git, import di Vercel (preset Next.js).
+2. Isi semua variabel dari `.env.example` (kecuali `SEED_*`) untuk Production/Preview.
+3. Jalankan `npm run db:migrate` dan `npm run db:seed` **sekali** dari mesin Anda dengan `DATABASE_URL` production.
+4. Deploy dan lakukan smoke test (lihat checklist di `docs/HANDOFF.md` §16–17). Geolocation & kamera hanya berfungsi di HTTPS.
 
-2. **Siapkan environment variables**
-   ```bash
-   cp .env.example .env.local
-   ```
-   Isi `DATABASE_URL` (Neon PostgreSQL), `AUTH_SECRET` (minimal 32 karakter acak), `ADMIN_SEED_EMAIL`, `ADMIN_SEED_PASSWORD`, serta kredensial `CLOUDINARY_*`.
+## Arsitektur
 
-3. **Jalankan migrasi & seed database**
-   ```bash
-   npm run db:migrate
-   npm run db:seed
-   ```
+```
+src/app            halaman (public /, admin /admin/*), route handler (/api/admin/*, /api/health)
+src/actions        Server Actions (validasi Zod → auth → service)
+src/services       aturan bisnis & query Drizzle (server-only)
+src/db             schema, koneksi Neon (lazy), seed
+src/lib            auth (jose + bcryptjs), cloudinary, validasi, rate-limit, util
+src/components     ui · public · guestbook · admin · motion
+drizzle/           migrasi SQL
+```
 
-4. **Jalankan server development**
-   ```bash
-   npm run dev
-   ```
-   Buka `http://localhost:3000` untuk halaman publik dan `http://localhost:3000/admin/login` untuk dashboard administrator.
+## Keputusan teknis & catatan
+
+| Topik | Keputusan |
+|---|---|
+| Auth | JWT HS256 di cookie `HttpOnly`/`Secure`/`SameSite=Lax`, 12 jam. `middleware.ts` hanya lapisan awal; setiap page/action/route memeriksa ulang sesi **dan role dari DB**. Role: `viewer` (lihat) < `admin` (kelola data) < `superadmin` (akun, retensi). |
+| Foto pengunjung | Di Cloudinary dengan delivery `authenticated`. Browser admin memuatnya lewat proxy `/api/admin/photo/[id]` (cek sesi); URL Cloudinary bertanda tangan tidak pernah dikirim ke browser. Foto & lokasi tidak pernah tampil publik. |
+| Ukuran upload | Foto dikompres di browser (maks 1600 px) karena request body Vercel ±4,5 MB. Batas server dapat diatur di Pengaturan (maks 4 MB). |
+| Lokasi | Hanya GPS browser (tanpa fallback IP). Koordinat dibulatkan ±1 m, tersimpan beserta akurasi & timestamp; server menolak lokasi lebih tua dari 60 menit. Reverse geocoding tidak diaktifkan (butuh provider + kebijakan privasi); detail menyediakan tautan peta. |
+| Kirim ganda | Tombol terkunci + `submission_key` unik di DB (idempoten) + kompensasi hapus file Cloudinary jika insert gagal. |
+| Anti-spam | Rate limit in-memory per instance (form 6/10 menit/IP, login 15/15 menit/IP & 6/email), honeypot. Untuk trafik tinggi ganti dengan Upstash Redis / Vercel KV; CAPTCHA belum dipasang. |
+| Kategori | Kategori yang sudah dipakai kunjungan hanya dinonaktifkan saat dihapus agar riwayat utuh. Tambahan kolom di luar PRD: `requires_detail` (pilihan "Lainnya"), `submission_key`, `focal_x/focal_y` (titik fokus gambar). |
+| Gambar | `<img>` + transformasi URL Cloudinary (`f_auto,q_auto`, srcset) menggantikan `next/image`, karena sumber gambar bisa URL online sembarang. Fallback otomatis ke `/fallback.svg`. |
+| Font | Self-hosted lewat `@fontsource-variable` (Plus Jakarta Sans + Inter), tanpa request ke Google saat build. |
+| Retensi | Atur masa simpan di Pengaturan; tombol superadmin menghapus data kedaluwarsa (belum otomatis — tambahkan Vercel Cron bila perlu). |
+| Konten awal | Tidak ada data kunjungan atau gambar dummy. Landing page menampilkan fallback sampai admin menambah foto di `/admin/gallery`. |
+
+## Perintah
+
+`npm run dev | build | start | typecheck | db:generate | db:migrate | db:studio | db:seed`

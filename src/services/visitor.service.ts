@@ -1,165 +1,64 @@
 import "server-only";
-import { db } from "@/db";
-import { visitors, visitPurposes, referralSources } from "@/db/schema";
-import { and, count, desc, eq, gte, ilike, lte } from "drizzle-orm";
-import { deleteCloudinaryAsset } from "@/lib/cloudinary";
-import { recordAuditLog } from "./audit.service";
+import { and, count, desc, eq, gte, ilike, lt, sql, type SQL } from "drizzle-orm";
+import { db, referralSources, visitPurposes, visitors } from "@/db";
+import type { VisitorFilter } from "@/lib/validations";
+import { deleteImage } from "@/lib/cloudinary";
 
-export interface VisitorListFilter {
-  page?: number;
-  pageSize?: number;
-  search?: string;
-  purposeId?: string;
-  referralId?: string;
-  dateFrom?: string;
-  dateTo?: string;
+export const PAGE_SIZE = 20;
+const TZ = "Asia/Jakarta";
+
+function where(f: Partial<VisitorFilter>) {
+  const c: SQL[] = [];
+  if (f.q) c.push(ilike(visitors.name, `%${f.q.replace(/[\\%_]/g, "\\$&")}%`));
+  if (f.from) c.push(gte(visitors.visitedAt, sql`((${f.from}::date)::timestamp AT TIME ZONE ${TZ})`));
+  if (f.to) c.push(lt(visitors.visitedAt, sql`(((${f.to}::date + 1))::timestamp AT TIME ZONE ${TZ})`));
+  if (f.purpose) c.push(eq(visitors.visitPurposeId, f.purpose));
+  if (f.referral) c.push(eq(visitors.referralSourceId, f.referral));
+  return c.length ? and(...c) : undefined;
 }
 
-export interface VisitorWithRelations {
-  id: string;
-  name: string;
-  origin: string;
-  photoUrl: string;
-  photoPublicId: string;
-  latitude: number;
-  longitude: number;
-  locationAccuracy: number | null;
-  locationCapturedAt: Date;
-  visitPurposeId: string;
-  visitPurposeName: string;
-  otherPurpose: string | null;
-  referralSourceId: string;
-  referralSourceName: string;
-  otherReferral: string | null;
-  visitedAt: Date;
-  consentAt: Date;
-  createdAt: Date;
-  updatedAt: Date;
-}
+const listColumns = {
+  id: visitors.id,
+  name: visitors.name,
+  origin: visitors.origin,
+  visitedAt: visitors.visitedAt,
+  purpose: visitPurposes.name,
+  referral: referralSources.name,
+  otherPurpose: visitors.otherPurpose,
+  otherReferral: visitors.otherReferral,
+  latitude: visitors.latitude,
+  longitude: visitors.longitude,
+};
 
-function buildVisitorWhereClauses(filter: VisitorListFilter) {
-  const clauses = [];
-
-  if (filter.search && filter.search.trim()) {
-    clauses.push(ilike(visitors.name, `%${filter.search.trim()}%`));
-  }
-  if (filter.purposeId) {
-    clauses.push(eq(visitors.visitPurposeId, filter.purposeId));
-  }
-  if (filter.referralId) {
-    clauses.push(eq(visitors.referralSourceId, filter.referralId));
-  }
-  if (filter.dateFrom) {
-    const start = new Date(`${filter.dateFrom}T00:00:00.000+07:00`);
-    if (!Number.isNaN(start.getTime())) {
-      clauses.push(gte(visitors.visitedAt, start));
-    }
-  }
-  if (filter.dateTo) {
-    const end = new Date(`${filter.dateTo}T23:59:59.999+07:00`);
-    if (!Number.isNaN(end.getTime())) {
-      clauses.push(lte(visitors.visitedAt, end));
-    }
-  }
-
-  return clauses.length > 0 ? and(...clauses) : undefined;
-}
-
-export async function listVisitorsPaginated(filter: VisitorListFilter) {
-  const page = Math.max(1, filter.page || 1);
-  const pageSize = Math.min(100, Math.max(5, filter.pageSize || 15));
-  const offset = (page - 1) * pageSize;
-  const whereClause = buildVisitorWhereClauses(filter);
-
-  const [{ total }] = await db
-    .select({ total: count() })
-    .from(visitors)
-    .where(whereClause);
-
-  const rows = await db
-    .select({
-      id: visitors.id,
-      name: visitors.name,
-      origin: visitors.origin,
-      photoUrl: visitors.photoUrl,
-      photoPublicId: visitors.photoPublicId,
-      latitude: visitors.latitude,
-      longitude: visitors.longitude,
-      locationAccuracy: visitors.locationAccuracy,
-      locationCapturedAt: visitors.locationCapturedAt,
-      visitPurposeId: visitors.visitPurposeId,
-      visitPurposeName: visitPurposes.name,
-      otherPurpose: visitors.otherPurpose,
-      referralSourceId: visitors.referralSourceId,
-      referralSourceName: referralSources.name,
-      otherReferral: visitors.otherReferral,
-      visitedAt: visitors.visitedAt,
-      consentAt: visitors.consentAt,
-      createdAt: visitors.createdAt,
-      updatedAt: visitors.updatedAt,
-    })
+const joined = () =>
+  db
+    .select(listColumns)
     .from(visitors)
     .innerJoin(visitPurposes, eq(visitors.visitPurposeId, visitPurposes.id))
-    .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id))
-    .where(whereClause)
-    .orderBy(desc(visitors.visitedAt))
-    .limit(pageSize)
-    .offset(offset);
+    .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id));
 
-  return {
-    items: rows satisfies VisitorWithRelations[],
-    total,
-    page,
-    pageSize,
-    totalPages: Math.max(1, Math.ceil(total / pageSize)),
-  };
+export async function listVisitors(f: VisitorFilter) {
+  const w = where(f);
+  const [rows, [{ total }]] = await Promise.all([
+    joined().where(w).orderBy(desc(visitors.visitedAt)).limit(PAGE_SIZE).offset((f.page - 1) * PAGE_SIZE),
+    db.select({ total: count() }).from(visitors).where(w),
+  ]);
+  return { rows, total, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)) };
 }
 
-export async function listAllVisitorsForExport(filter: VisitorListFilter) {
-  const whereClause = buildVisitorWhereClauses(filter);
-  return db
-    .select({
-      id: visitors.id,
-      name: visitors.name,
-      origin: visitors.origin,
-      latitude: visitors.latitude,
-      longitude: visitors.longitude,
-      locationAccuracy: visitors.locationAccuracy,
-      locationCapturedAt: visitors.locationCapturedAt,
-      visitPurposeName: visitPurposes.name,
-      otherPurpose: visitors.otherPurpose,
-      referralSourceName: referralSources.name,
-      otherReferral: visitors.otherReferral,
-      visitedAt: visitors.visitedAt,
-      consentAt: visitors.consentAt,
-    })
-    .from(visitors)
-    .innerJoin(visitPurposes, eq(visitors.visitPurposeId, visitPurposes.id))
-    .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id))
-    .where(whereClause)
-    .orderBy(desc(visitors.visitedAt))
-    .limit(5000);
+export async function exportVisitors(f: Partial<VisitorFilter>, limit = 20000) {
+  return joined().where(where(f)).orderBy(desc(visitors.visitedAt)).limit(limit);
 }
 
-export async function getVisitorById(id: string): Promise<VisitorWithRelations | null> {
-  const rows = await db
+export async function getVisitor(id: string) {
+  const [row] = await db
     .select({
-      id: visitors.id,
-      name: visitors.name,
-      origin: visitors.origin,
-      photoUrl: visitors.photoUrl,
+      ...listColumns,
       photoPublicId: visitors.photoPublicId,
-      latitude: visitors.latitude,
-      longitude: visitors.longitude,
-      locationAccuracy: visitors.locationAccuracy,
-      locationCapturedAt: visitors.locationCapturedAt,
       visitPurposeId: visitors.visitPurposeId,
-      visitPurposeName: visitPurposes.name,
-      otherPurpose: visitors.otherPurpose,
       referralSourceId: visitors.referralSourceId,
-      referralSourceName: referralSources.name,
-      otherReferral: visitors.otherReferral,
-      visitedAt: visitors.visitedAt,
+      accuracy: visitors.locationAccuracy,
+      capturedAt: visitors.locationCapturedAt,
       consentAt: visitors.consentAt,
       createdAt: visitors.createdAt,
       updatedAt: visitors.updatedAt,
@@ -169,28 +68,43 @@ export async function getVisitorById(id: string): Promise<VisitorWithRelations |
     .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id))
     .where(eq(visitors.id, id))
     .limit(1);
-
-  return rows[0] ?? null;
+  return row ?? null;
 }
 
-export async function deleteVisitorById(visitorId: string, adminId: string): Promise<boolean> {
-  const existing = await getVisitorById(visitorId);
-  if (!existing) return false;
+export async function getVisitorPhotoId(id: string) {
+  const [row] = await db.select({ p: visitors.photoPublicId }).from(visitors).where(eq(visitors.id, id)).limit(1);
+  return row?.p ?? null;
+}
 
-  await db.delete(visitors).where(eq(visitors.id, visitorId));
+export type NewVisitor = typeof visitors.$inferInsert;
 
-  // Kompensasi penghapusan foto privat di Cloudinary
-  if (existing.photoPublicId) {
-    await deleteCloudinaryAsset(existing.photoPublicId, "authenticated");
-  }
+export async function createVisitor(v: NewVisitor) {
+  const res = await db.insert(visitors).values(v).onConflictDoNothing({ target: visitors.submissionKey }).returning({ id: visitors.id });
+  return { created: res.length > 0 };
+}
 
-  await recordAuditLog({
-    adminId,
-    action: "DELETE_VISITOR",
-    entityType: "visitor",
-    entityId: visitorId,
-    metadata: { name: existing.name, origin: existing.origin },
-  });
+export async function updateVisitor(
+  id: string,
+  patch: Pick<NewVisitor, "name" | "origin" | "visitPurposeId" | "referralSourceId" | "otherPurpose" | "otherReferral">,
+) {
+  const res = await db
+    .update(visitors)
+    .set({ ...patch, otherPurpose: patch.otherPurpose ?? null, otherReferral: patch.otherReferral ?? null })
+    .where(eq(visitors.id, id))
+    .returning({ id: visitors.id });
+  return res.length > 0;
+}
 
+export async function deleteVisitor(id: string) {
+  const [row] = await db.delete(visitors).where(eq(visitors.id, id)).returning({ p: visitors.photoPublicId });
+  if (!row) return false;
+  await deleteImage(row.p, "visitor"); // kegagalan hapus file dicatat di log, tidak membatalkan penghapusan data
   return true;
+}
+
+export async function purgeOlderThan(days: number) {
+  const cutoff = new Date(Date.now() - days * 86400_000);
+  const rows = await db.delete(visitors).where(lt(visitors.visitedAt, cutoff)).returning({ p: visitors.photoPublicId });
+  await Promise.all(rows.map((r) => deleteImage(r.p, "visitor")));
+  return rows.length;
 }

@@ -1,57 +1,47 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { jwtVerify } from "jose";
 
-const COOKIE_NAME = process.env.ADMIN_SESSION_COOKIE || "kapao_admin_session";
+/**
+ * Lapisan pertama: tolak request tanpa sesi valid ke /admin/*.
+ * Otorisasi sebenarnya tetap diperiksa lagi di setiap page, Server Action, dan Route Handler.
+ */
+export async function middleware(req: NextRequest) {
+  const { pathname, search } = req.nextUrl;
+  const isLogin = pathname === "/admin/login";
+  const cookieName = process.env.ADMIN_SESSION_COOKIE ?? "kapao_admin_session";
+  const token = req.cookies.get(cookieName)?.value;
 
-async function hasValidSession(token: string | undefined): Promise<boolean> {
-  if (!token) return false;
-  const secret = process.env.AUTH_SECRET;
-  if (!secret) return false;
-  try {
-    await jwtVerify(token, new TextEncoder().encode(secret));
-    return true;
-  } catch {
-    return false;
+  let valid = false;
+  if (token && process.env.AUTH_SECRET) {
+    try {
+      await jwtVerify(token, new TextEncoder().encode(process.env.AUTH_SECRET), { algorithms: ["HS256"] });
+      valid = true;
+    } catch {
+      valid = false;
+    }
   }
-}
 
-export async function middleware(request: NextRequest) {
-  const { pathname } = request.nextUrl;
-  const token = request.cookies.get(COOKIE_NAME)?.value;
-  const isAuthenticated = await hasValidSession(token);
-
-  // Proteksi API admin
   if (pathname.startsWith("/api/admin")) {
-    if (!isAuthenticated) {
-      return NextResponse.json(
-        { error: "Sesi administrator tidak valid atau telah berakhir." },
-        { status: 401 }
-      );
-    }
+    if (!valid) return NextResponse.json({ error: "Tidak diizinkan." }, { status: 401 });
     return NextResponse.next();
   }
 
-  // Halaman login admin
-  if (pathname === "/admin/login") {
-    if (isAuthenticated) {
-      return NextResponse.redirect(new URL("/admin/dashboard", request.url));
-    }
-    return NextResponse.next();
+  if (!valid && !isLogin) {
+    const url = req.nextUrl.clone();
+    url.pathname = "/admin/login";
+    url.search = `?next=${encodeURIComponent(pathname + search)}${token ? "&expired=1" : ""}`;
+    return NextResponse.redirect(url);
   }
-
-  // Seluruh route /admin/* lainnya wajib terautentikasi
-  if (pathname.startsWith("/admin")) {
-    if (!isAuthenticated) {
-      const loginUrl = new URL("/admin/login", request.url);
-      loginUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(loginUrl);
-    }
-    return NextResponse.next();
+  if (valid && isLogin) {
+    const url = req.nextUrl.clone();
+    url.pathname = "/admin/dashboard";
+    url.search = "";
+    return NextResponse.redirect(url);
   }
-
-  return NextResponse.next();
+  const res = NextResponse.next();
+  res.headers.set("Cache-Control", "no-store");
+  res.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return res;
 }
 
-export const config = {
-  matcher: ["/admin/:path*", "/api/admin/:path*"],
-};
+export const config = { matcher: ["/admin/:path*", "/api/admin/:path*"] };

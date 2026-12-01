@@ -1,100 +1,32 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
-import { db } from "@/db";
-import { visitors } from "@/db/schema";
-import { eq } from "drizzle-orm";
-import { requireAdminForAction } from "@/lib/auth/guard";
-import { updateVisitorSchema } from "@/lib/validations/admin";
-import { deleteVisitorById } from "@/services/visitor.service";
-import { recordAuditLog } from "@/services/audit.service";
-import type { ActionResult } from "@/lib/utils";
+import { fail, ok, type ActionResult, type FormState } from "@/lib/result";
+import { fieldErrors, visitorUpdateSchema } from "@/lib/validations";
+import { requireAdmin } from "@/lib/auth/guard";
+import { safe } from "@/lib/auth/safe";
+import { audit } from "@/services/audit.service";
+import { deleteVisitor, updateVisitor } from "@/services/visitor.service";
+import { refreshAdmin } from "./_helpers";
 
-export async function updateVisitorAction(
-  formData: FormData
-): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-
-  const parsed = updateVisitorSchema.safeParse({
-    id: formData.get("id"),
-    name: formData.get("name"),
-    origin: formData.get("origin"),
-    visitPurposeId: formData.get("visitPurposeId"),
-    otherPurpose: formData.get("otherPurpose") || null,
-    referralSourceId: formData.get("referralSourceId"),
-    otherReferral: formData.get("otherReferral") || null,
-    visitedAt: formData.get("visitedAt"),
+export async function updateVisitorAction(_p: FormState, fd: FormData): Promise<FormState> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    const parsed = visitorUpdateSchema.safeParse(Object.fromEntries(fd));
+    if (!parsed.success) return fail("VALIDATION", "Periksa kembali isian.", fieldErrors(parsed.error));
+    const { id, ...patch } = parsed.data;
+    if (!(await updateVisitor(id, patch))) return fail("NOT_FOUND", "Data pengunjung tidak ditemukan.");
+    await audit(admin.id, "visitor.update", "visitor", id, { fields: Object.keys(patch) });
+    refreshAdmin();
+    return ok(undefined, "Perubahan disimpan.");
   });
-
-  if (!parsed.success) {
-    return {
-      success: false,
-      error: {
-        code: "VALIDATION_ERROR",
-        message: parsed.error.issues[0]?.message || "Data pembaruan tidak valid.",
-      },
-    };
-  }
-
-  const visitedDate = new Date(parsed.data.visitedAt);
-  if (Number.isNaN(visitedDate.getTime())) {
-    return {
-      success: false,
-      error: {
-        code: "INVALID_DATE",
-        message: "Format waktu kunjungan tidak valid.",
-      },
-    };
-  }
-
-  await db
-    .update(visitors)
-    .set({
-      name: parsed.data.name,
-      origin: parsed.data.origin,
-      visitPurposeId: parsed.data.visitPurposeId,
-      otherPurpose: parsed.data.otherPurpose || null,
-      referralSourceId: parsed.data.referralSourceId,
-      otherReferral: parsed.data.otherReferral || null,
-      visitedAt: visitedDate,
-      updatedAt: new Date(),
-    })
-    .where(eq(visitors.id, parsed.data.id));
-
-  await recordAuditLog({
-    adminId: session.sub,
-    action: "UPDATE_VISITOR",
-    entityType: "visitor",
-    entityId: parsed.data.id,
-    metadata: { name: parsed.data.name, origin: parsed.data.origin },
-  });
-
-  revalidatePath("/admin/dashboard");
-  revalidatePath("/admin/visitors");
-  revalidatePath(`/admin/visitors/${parsed.data.id}`);
-
-  return { success: true, data: undefined };
 }
 
-export async function deleteVisitorAction(visitorId: string): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-  if (!visitorId) {
-    return {
-      success: false,
-      error: { code: "INVALID_ID", message: "ID pengunjung tidak valid." },
-    };
-  }
-
-  const deleted = await deleteVisitorById(visitorId, session.sub);
-  if (!deleted) {
-    return {
-      success: false,
-      error: { code: "NOT_FOUND", message: "Data pengunjung tidak ditemukan." },
-    };
-  }
-
-  revalidatePath("/admin/dashboard");
-  revalidatePath("/admin/visitors");
-
-  return { success: true, data: undefined };
+export async function deleteVisitorAction(id: string): Promise<ActionResult> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    if (!(await deleteVisitor(id))) return fail("NOT_FOUND", "Data pengunjung tidak ditemukan.");
+    await audit(admin.id, "visitor.delete", "visitor", id);
+    refreshAdmin();
+    return ok(undefined, "Data kunjungan dihapus.");
+  });
 }

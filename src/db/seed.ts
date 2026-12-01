@@ -1,205 +1,43 @@
-import { config } from "dotenv"; config({ path: ".env.local" }); config();
+/* Seed aman & idempoten: admin pertama (dari env), pilihan formulir awal. Tidak membuat data kunjungan palsu. */
 import { neon } from "@neondatabase/serverless";
 import { drizzle } from "drizzle-orm/neon-http";
 import bcrypt from "bcryptjs";
-import {
-  admins,
-  visitPurposes,
-  referralSources,
-  galleryImages,
-  siteSettings,
-} from "./schema";
-import { count } from "drizzle-orm";
+import * as s from "./schema";
+
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error("DATABASE_URL belum diatur (gunakan .env.local).");
+const db = drizzle(neon(url), { schema: s });
+
+const PURPOSES: [string, boolean][] = [
+  ["Wisata / Rekreasi", false], ["Kunjungan Pribadi", false], ["Pendidikan", false],
+  ["Pekerjaan / Bisnis", false], ["Acara / Kegiatan", false], ["Kunjungan Instansi", false], ["Lainnya", true],
+];
+const REFERRALS: [string, boolean][] = [
+  ["Instagram", false], ["TikTok", false], ["Facebook", false], ["Google / Google Maps", false],
+  ["Teman atau Keluarga", false], ["Rekomendasi Orang Lain", false], ["Media Massa", false],
+  ["Melihat Langsung", false], ["Lainnya", true],
+];
 
 async function main() {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
-    throw new Error("DATABASE_URL tidak ditemukan di environment.");
+  await db.insert(s.visitPurposes).values(PURPOSES.map(([name, requiresDetail]) => ({ name, requiresDetail }))).onConflictDoNothing();
+  await db.insert(s.referralSources).values(REFERRALS.map(([name, requiresDetail]) => ({ name, requiresDetail }))).onConflictDoNothing();
+
+  const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+  const password = process.env.SEED_ADMIN_PASSWORD;
+  const name = process.env.SEED_ADMIN_NAME?.trim() || "Administrator";
+  if (!email || !password) {
+    console.log("Pilihan formulir dibuat. SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD kosong, admin tidak dibuat.");
+    return;
   }
+  if (password.length < 12 || /ganti-dengan|password123/i.test(password))
+    throw new Error("SEED_ADMIN_PASSWORD terlalu lemah / masih placeholder (minimal 12 karakter).");
 
-  const sql = neon(databaseUrl);
-  const db = drizzle(sql);
-
-  const adminName = process.env.ADMIN_SEED_NAME || "Administrator Kapao City";
-  const adminEmail = (process.env.ADMIN_SEED_EMAIL || "admin@kapaocity.id").toLowerCase().trim();
-  const adminPassword = process.env.ADMIN_SEED_PASSWORD;
-
-  if (!adminPassword || adminPassword.length < 10) {
-    throw new Error(
-      "ADMIN_SEED_PASSWORD wajib diisi minimal 10 karakter sebelum menjalankan seed."
-    );
-  }
-
-  if (
-    process.env.NODE_ENV === "production" &&
-    adminPassword === "GantiDenganPasswordKuat123!"
-  ) {
-    throw new Error(
-      "Dilarang menggunakan password seed default di environment production!"
-    );
-  }
-
-  console.log("Menjalankan seed data Kapao City...");
-
-  // 1. Seed Super Admin
-  const passwordHash = await bcrypt.hash(adminPassword, 12);
-  await db
-    .insert(admins)
-    .values({
-      name: adminName,
-      email: adminEmail,
-      passwordHash,
-      role: "super_admin",
-    })
-    .onConflictDoNothing({ target: admins.email });
-
-  // 2. Seed Visit Purposes
-  const defaultPurposes = [
-    "Wisata / Rekreasi",
-    "Kunjungan Pribadi",
-    "Pendidikan",
-    "Pekerjaan / Bisnis",
-    "Acara / Kegiatan",
-    "Kunjungan Instansi",
-    "Lainnya",
-  ];
-
-  for (const name of defaultPurposes) {
-    await db
-      .insert(visitPurposes)
-      .values({ name, isActive: true })
-      .onConflictDoNothing({ target: visitPurposes.name });
-  }
-
-  // 3. Seed Referral Sources
-  const defaultReferrals = [
-    "Instagram",
-    "TikTok",
-    "Facebook",
-    "Google / Google Maps",
-    "Teman atau Keluarga",
-    "Rekomendasi Orang Lain",
-    "Media Massa",
-    "Melihat Langsung",
-    "Lainnya",
-  ];
-
-  for (const name of defaultReferrals) {
-    await db
-      .insert(referralSources)
-      .values({ name, isActive: true })
-      .onConflictDoNothing({ target: referralSources.name });
-  }
-
-  // 4. Seed Initial Showcase & Gallery Images (hanya jika tabel gallery_images kosong)
-  const [{ total: existingGalleryCount }] = await db
-    .select({ total: count() })
-    .from(galleryImages);
-
-  if (existingGalleryCount === 0) {
-    await db.insert(galleryImages).values([
-      {
-        imageUrl: "/images/hero-kapao-1.svg",
-        title: "Paviliun Utama Kapao City",
-        caption:
-          "Harmoni arsitektur ekologis dan lanskap hijau terbuka yang menyambut setiap langkah pengunjung.",
-        displayOrder: 1,
-        isHero: true,
-        isActive: true,
-      },
-      {
-        imageUrl: "/images/hero-kapao-2.svg",
-        title: "Teras Kanopi & Jalur Botani",
-        caption:
-          "Ruang kontemplasi berudara segar dengan pencahayaan alami dan tata ruang ramah pejalan kaki.",
-        displayOrder: 2,
-        isHero: true,
-        isActive: true,
-      },
-      {
-        imageUrl: "/images/gallery-canopy.svg",
-        title: "Koridor Hijau Timur",
-        caption: "Koleksi vegetasi lokal terkurasi yang menjaga kesejukan mikro di kawasan Kapao City.",
-        displayOrder: 3,
-        isHero: false,
-        isActive: true,
-      },
-      {
-        imageUrl: "/images/gallery-pavilion.svg",
-        title: "Galeri Kaca & Ruang Dialog",
-        caption: "Fasilitas pertemuan komunitas, riset, dan pertukaran gagasan lintas disiplin.",
-        displayOrder: 4,
-        isHero: false,
-        isActive: true,
-      },
-      {
-        imageUrl: "/images/gallery-terrace.svg",
-        title: "Teras Senja Kapao",
-        caption: "Panorama perbukitan hijau saat cahaya sore menyentuh kontur taman berundak.",
-        displayOrder: 5,
-        isHero: false,
-        isActive: true,
-      },
-      {
-        imageUrl: "/images/gallery-trail.svg",
-        title: "Lintasan Jelajah Alam",
-        caption: "Jalur eksplorasi terpadu yang menghubungkan titik-titik edukasi dan ruang publik.",
-        displayOrder: 6,
-        isHero: false,
-        isActive: true,
-      },
-    ]);
-  }
-
-  // 5. Seed Default Site Settings
-  const defaultSettings: Record<string, unknown> = {
-    website_name: "Kapao City",
-    website_tagline: "Digital Guestbook & Living Sanctuary",
-    description:
-      "Ruang pertemuan antara arsitektur organik, keteduhan alam, dan dokumentasi jejak kunjungan yang bermakna.",
-    hero_heading: "Setiap Kunjungan Adalah Bagian Dari Cerita Kapao City",
-    hero_subheading:
-      "Abadikan kehadiran Anda secara instan tanpa perlu membuat akun—terhubung dengan ruang, alam, dan arsip digital kami.",
-    cta_text: "Catat Kunjungan Anda",
-    about_title: "Tentang Kapao City",
-    about_body:
-      "Kapao City dirancang sebagai ruang hidup yang memadukan estetika hijau berkelanjutan dengan tata kelola modern. Melalui buku tamu digital ini, setiap kehadiran tamu didokumentasikan secara terstruktur untuk mendukung peningkatan kualitas layanan, riset kunjungan, dan pelestarian kawasan tanpa mengurangi kenyamanan privasi pengunjung.",
-    about_highlights: [
-      {
-        label: "Registrasi Instan",
-        detail: "Tanpa pembuatan akun atau kata sandi—cukup isi identitas singkat, foto, dan lokasi aktual.",
-      },
-      {
-        label: "Privasi Terlindungi",
-        detail: "Foto dan koordinat kunjungan disimpan secara privat dan hanya dapat diakses pengelola berwenang.",
-      },
-      {
-        label: "Arsip Terstruktur",
-        detail: "Mendukung pengelolaan kawasan berbasis data kunjungan aktual yang akurat.",
-      },
-    ],
-    footer_address: "Kawasan Terpadu Kapao City, Indonesia",
-    footer_contact: "halo@kapaocity.id",
-    footer_instagram: "https://instagram.com",
-    footer_tiktok: "https://tiktok.com",
-    footer_website: "https://kapaocity.id",
-    default_theme: "system",
-    max_visitor_photo_mb: Number(process.env.MAX_VISITOR_PHOTO_MB || 8),
-    max_gallery_image_mb: Number(process.env.MAX_GALLERY_IMAGE_MB || 12),
-    retention_days: 365,
-  };
-
-  for (const [settingKey, settingValue] of Object.entries(defaultSettings)) {
-    await db
-      .insert(siteSettings)
-      .values({ settingKey, settingValue })
-      .onConflictDoNothing({ target: siteSettings.settingKey });
-  }
-
-  console.log(`Seed selesai. Admin siap digunakan: ${adminEmail}`);
+  const res = await db
+    .insert(s.admins)
+    .values({ name, email, role: "superadmin", passwordHash: await bcrypt.hash(password, 12) })
+    .onConflictDoNothing({ target: s.admins.email })
+    .returning({ id: s.admins.id });
+  console.log(res.length ? `Superadmin dibuat: ${email}` : `Admin ${email} sudah ada, dilewati.`);
 }
 
-main().catch((err) => {
-  console.error("Gagal menjalankan seed:", err);
-  process.exit(1);
-});
+main().catch((e) => { console.error(e); process.exit(1); });

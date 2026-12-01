@@ -1,240 +1,87 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
-import { db } from "@/db";
-import {
-  siteSettings,
-  visitPurposes,
-  referralSources,
-  admins,
-} from "@/db/schema";
-import { eq } from "drizzle-orm";
-import {
-  requireAdminForAction,
-  requireSuperAdminForAction,
-} from "@/lib/auth/guard";
-import {
-  systemSettingsSchema,
-  taxonomyItemSchema,
-} from "@/lib/validations/admin";
-import { createAdminSchema } from "@/lib/validations/auth";
-import { hashPassword } from "@/lib/auth/password";
-import { recordAuditLog } from "@/services/audit.service";
-import type { ActionResult } from "@/lib/utils";
+import { fail, ok, type ActionResult, type FormState } from "@/lib/result";
+import { fieldErrors, settingsSchema, taxonomySchema } from "@/lib/validations";
+import { requireAdmin } from "@/lib/auth/guard";
+import { safe } from "@/lib/auth/safe";
+import { audit } from "@/services/audit.service";
+import { saveSetting, getSettings } from "@/services/settings.service";
+import { createTaxonomy, removeTaxonomy, updateTaxonomy, type TaxonomyKind } from "@/services/taxonomy.service";
+import { purgeOlderThan } from "@/services/visitor.service";
+import { refreshAll, str } from "./_helpers";
 
-export async function updateSystemSettingsAction(
-  formData: FormData
-): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-
-  const parsed = systemSettingsSchema.safeParse({
-    default_theme: formData.get("default_theme"),
-    max_visitor_photo_mb: formData.get("max_visitor_photo_mb"),
-    max_gallery_image_mb: formData.get("max_gallery_image_mb"),
-    retention_days: formData.get("retention_days"),
+export async function savePreferencesAction(_p: FormState, fd: FormData): Promise<FormState> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    const parsed = settingsSchema.safeParse(Object.fromEntries(fd));
+    if (!parsed.success) return fail("VALIDATION", "Periksa kembali isian.", fieldErrors(parsed.error));
+    await saveSetting("preferences", parsed.data);
+    await audit(admin.id, "settings.update", "site_settings", "preferences", parsed.data);
+    refreshAll();
+    return ok(undefined, "Pengaturan disimpan.");
   });
-
-  if (!parsed.success) {
-    return {
-      success: false,
-      error: {
-        code: "VALIDATION_ERROR",
-        message: parsed.error.issues[0]?.message || "Konfigurasi sistem tidak valid.",
-      },
-    };
-  }
-
-  for (const [settingKey, settingValue] of Object.entries(parsed.data)) {
-    await db
-      .insert(siteSettings)
-      .values({ settingKey, settingValue, updatedAt: new Date() })
-      .onConflictDoUpdate({
-        target: siteSettings.settingKey,
-        set: { settingValue, updatedAt: new Date() },
-      });
-  }
-
-  await recordAuditLog({
-    adminId: session.sub,
-    action: "UPDATE_SYSTEM_SETTINGS",
-    entityType: "site_settings",
-    metadata: parsed.data,
-  });
-
-  revalidatePath("/");
-  revalidatePath("/admin/settings");
-
-  return { success: true, data: undefined };
 }
 
-export async function createVisitPurposeAction(name: string): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-  const parsed = taxonomyItemSchema.safeParse({ name });
-  if (!parsed.success) {
-    return {
-      success: false,
-      error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0].message },
-    };
-  }
-
-  try {
-    const [created] = await db
-      .insert(visitPurposes)
-      .values({ name: parsed.data.name, isActive: true })
-      .returning({ id: visitPurposes.id });
-
-    await recordAuditLog({
-      adminId: session.sub,
-      action: "CREATE_VISIT_PURPOSE",
-      entityType: "visit_purpose",
-      entityId: created.id,
-      metadata: { name: parsed.data.name },
-    });
-
-    revalidatePath("/");
-    revalidatePath("/admin/settings");
-    return { success: true, data: undefined };
-  } catch {
-    return {
-      success: false,
-      error: { code: "DUPLICATE", message: "Kategori alasan kunjungan tersebut sudah ada." },
-    };
-  }
+export async function addTaxonomyAction(kind: TaxonomyKind, _p: FormState, fd: FormData): Promise<FormState> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    const parsed = taxonomySchema.safeParse({ name: str(fd, "name") });
+    if (!parsed.success) return fail("VALIDATION", "Nama wajib diisi.", fieldErrors(parsed.error));
+    try {
+      await createTaxonomy(kind, parsed.data.name, fd.get("requiresDetail") === "on");
+    } catch {
+      return fail("DUPLICATE", "Nama tersebut sudah ada.");
+    }
+    await audit(admin.id, `${kind}.create`, kind, null, { name: parsed.data.name });
+    refreshAll();
+    return ok(undefined, "Pilihan ditambahkan.");
+  });
 }
 
-export async function toggleVisitPurposeAction(
+export async function updateTaxonomyAction(
+  kind: TaxonomyKind,
   id: string,
-  isActive: boolean
-): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-  await db
-    .update(visitPurposes)
-    .set({ isActive })
-    .where(eq(visitPurposes.id, id));
-
-  await recordAuditLog({
-    adminId: session.sub,
-    action: "TOGGLE_VISIT_PURPOSE",
-    entityType: "visit_purpose",
-    entityId: id,
-    metadata: { isActive },
+  patch: { name?: string; requiresDetail?: boolean; isActive?: boolean },
+): Promise<ActionResult> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    if (patch.name !== undefined) {
+      const p = taxonomySchema.safeParse({ name: patch.name });
+      if (!p.success) return fail("VALIDATION", "Nama wajib diisi (maks. 60 karakter).");
+      patch.name = p.data.name;
+    }
+    try {
+      await updateTaxonomy(kind, id, patch);
+    } catch {
+      return fail("DUPLICATE", "Nama tersebut sudah ada.");
+    }
+    await audit(admin.id, `${kind}.update`, kind, id, patch);
+    refreshAll();
+    return ok(undefined, "Perubahan disimpan.");
   });
-
-  revalidatePath("/");
-  revalidatePath("/admin/settings");
-  return { success: true, data: undefined };
 }
 
-export async function createReferralSourceAction(name: string): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-  const parsed = taxonomyItemSchema.safeParse({ name });
-  if (!parsed.success) {
-    return {
-      success: false,
-      error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0].message },
-    };
-  }
-
-  try {
-    const [created] = await db
-      .insert(referralSources)
-      .values({ name: parsed.data.name, isActive: true })
-      .returning({ id: referralSources.id });
-
-    await recordAuditLog({
-      adminId: session.sub,
-      action: "CREATE_REFERRAL_SOURCE",
-      entityType: "referral_source",
-      entityId: created.id,
-      metadata: { name: parsed.data.name },
-    });
-
-    revalidatePath("/");
-    revalidatePath("/admin/settings");
-    return { success: true, data: undefined };
-  } catch {
-    return {
-      success: false,
-      error: { code: "DUPLICATE", message: "Sumber informasi tersebut sudah ada." },
-    };
-  }
+export async function removeTaxonomyAction(kind: TaxonomyKind, id: string): Promise<ActionResult> {
+  return safe(async () => {
+    const admin = await requireAdmin("admin");
+    const r = await removeTaxonomy(kind, id);
+    await audit(admin.id, `${kind}.delete`, kind, id, r);
+    refreshAll();
+    return ok(
+      undefined,
+      r.deleted ? "Pilihan dihapus." : `Pilihan dipakai ${r.usedBy} kunjungan, jadi dinonaktifkan (riwayat tetap utuh).`,
+    );
+  });
 }
 
-export async function toggleReferralSourceAction(
-  id: string,
-  isActive: boolean
-): Promise<ActionResult<void>> {
-  const session = await requireAdminForAction();
-  await db
-    .update(referralSources)
-    .set({ isActive })
-    .where(eq(referralSources.id, id));
-
-  await recordAuditLog({
-    adminId: session.sub,
-    action: "TOGGLE_REFERRAL_SOURCE",
-    entityType: "referral_source",
-    entityId: id,
-    metadata: { isActive },
+/** Hapus kunjungan yang melewati masa retensi (beserta fotonya). */
+export async function purgeExpiredAction(): Promise<ActionResult> {
+  return safe(async () => {
+    const admin = await requireAdmin("superadmin");
+    const { preferences } = await getSettings();
+    const n = await purgeOlderThan(preferences.retentionDays);
+    await audit(admin.id, "visitor.purge", "visitor", null, { days: preferences.retentionDays, deleted: n });
+    refreshAll();
+    return ok(undefined, `${n} data kunjungan melewati ${preferences.retentionDays} hari dihapus.`);
   });
-
-  revalidatePath("/");
-  revalidatePath("/admin/settings");
-  return { success: true, data: undefined };
-}
-
-export async function createAdminUserAction(
-  formData: FormData
-): Promise<ActionResult<void>> {
-  const session = await requireSuperAdminForAction();
-
-  const parsed = createAdminSchema.safeParse({
-    name: formData.get("name"),
-    email: formData.get("email"),
-    password: formData.get("password"),
-    role: formData.get("role") || "admin",
-  });
-
-  if (!parsed.success) {
-    return {
-      success: false,
-      error: {
-        code: "VALIDATION_ERROR",
-        message: parsed.error.issues[0]?.message || "Data akun admin tidak valid.",
-      },
-    };
-  }
-
-  const passwordHash = await hashPassword(parsed.data.password);
-
-  try {
-    const [created] = await db
-      .insert(admins)
-      .values({
-        name: parsed.data.name,
-        email: parsed.data.email,
-        passwordHash,
-        role: parsed.data.role,
-      })
-      .returning({ id: admins.id });
-
-    await recordAuditLog({
-      adminId: session.sub,
-      action: "CREATE_ADMIN_USER",
-      entityType: "admin",
-      entityId: created.id,
-      metadata: { email: parsed.data.email, role: parsed.data.role },
-    });
-
-    revalidatePath("/admin/users");
-    return { success: true, data: undefined };
-  } catch {
-    return {
-      success: false,
-      error: {
-        code: "EMAIL_EXISTS",
-        message: "Email administrator sudah terdaftar.",
-      },
-    };
-  }
 }

@@ -1,165 +1,54 @@
 import "server-only";
-import { db } from "@/db";
-import { visitors, visitPurposes, referralSources } from "@/db/schema";
-import { count, desc, eq, gte, sql } from "drizzle-orm";
+import { count, desc, eq, sql } from "drizzle-orm";
+import { db, referralSources, visitPurposes, visitors } from "@/db";
+import { dayKey } from "@/lib/utils";
 
-export interface DistributionItem {
-  label: string;
-  count: number;
-  percentage: number;
-}
+const TZ = "Asia/Jakarta";
+const since = (unit: "day" | "week" | "month") =>
+  sql.raw(`(date_trunc('${unit}', now() at time zone '${TZ}') at time zone '${TZ}')`);
 
-export interface DailyTrendItem {
-  date: string;
-  label: string;
-  count: number;
-}
-
-export interface DashboardAnalyticsData {
-  totalVisitors: number;
-  todayVisitors: number;
-  weekVisitors: number;
-  monthVisitors: number;
-  dailyTrend: DailyTrendItem[];
-  purposeDistribution: DistributionItem[];
-  referralDistribution: DistributionItem[];
-  recentVisitors: {
-    id: string;
-    name: string;
-    origin: string;
-    purposeName: string;
-    referralName: string;
-    visitedAt: Date;
-  }[];
-}
-
-export async function getDashboardAnalytics(): Promise<DashboardAnalyticsData> {
-  const now = new Date();
-  const startOfToday = new Date(now);
-  startOfToday.setHours(0, 0, 0, 0);
-
-  const startOfWeek = new Date(now);
-  startOfWeek.setDate(now.getDate() - 7);
-  startOfWeek.setHours(0, 0, 0, 0);
-
-  const startOfMonth = new Date(now);
-  startOfMonth.setDate(now.getDate() - 30);
-  startOfMonth.setHours(0, 0, 0, 0);
-
-  const fourteenDaysAgo = new Date(now);
-  fourteenDaysAgo.setDate(now.getDate() - 13);
-  fourteenDaysAgo.setHours(0, 0, 0, 0);
-
-  const [
-    [{ totalVisitors }],
-    [{ todayVisitors }],
-    [{ weekVisitors }],
-    [{ monthVisitors }],
-    purposeRows,
-    referralRows,
-    recentRows,
-    trendRows,
-  ] = await Promise.all([
-    db.select({ totalVisitors: count() }).from(visitors),
-    db
-      .select({ todayVisitors: count() })
-      .from(visitors)
-      .where(gte(visitors.visitedAt, startOfToday)),
-    db
-      .select({ weekVisitors: count() })
-      .from(visitors)
-      .where(gte(visitors.visitedAt, startOfWeek)),
-    db
-      .select({ monthVisitors: count() })
-      .from(visitors)
-      .where(gte(visitors.visitedAt, startOfMonth)),
+export async function getDashboardData() {
+  const [[totals], daily, byPurpose, byReferral, recent] = await Promise.all([
     db
       .select({
-        label: visitPurposes.name,
-        count: count(),
+        total: count(),
+        today: sql<number>`count(*) filter (where ${visitors.visitedAt} >= ${since("day")})`.mapWith(Number),
+        week: sql<number>`count(*) filter (where ${visitors.visitedAt} >= ${since("week")})`.mapWith(Number),
+        month: sql<number>`count(*) filter (where ${visitors.visitedAt} >= ${since("month")})`.mapWith(Number),
       })
+      .from(visitors),
+    db
+      .select({
+        day: sql<string>`to_char(${visitors.visitedAt} at time zone ${TZ}, 'YYYY-MM-DD')`,
+        n: count(),
+      })
+      .from(visitors)
+      .where(sql`${visitors.visitedAt} >= now() - interval '30 days'`)
+      .groupBy(sql`1`),
+    db
+      .select({ label: visitPurposes.name, n: count() })
       .from(visitors)
       .innerJoin(visitPurposes, eq(visitors.visitPurposeId, visitPurposes.id))
       .groupBy(visitPurposes.name)
       .orderBy(desc(count())),
     db
-      .select({
-        label: referralSources.name,
-        count: count(),
-      })
+      .select({ label: referralSources.name, n: count() })
       .from(visitors)
       .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id))
       .groupBy(referralSources.name)
       .orderBy(desc(count())),
     db
-      .select({
-        id: visitors.id,
-        name: visitors.name,
-        origin: visitors.origin,
-        purposeName: visitPurposes.name,
-        referralName: referralSources.name,
-        visitedAt: visitors.visitedAt,
-      })
+      .select({ id: visitors.id, name: visitors.name, origin: visitors.origin, visitedAt: visitors.visitedAt })
       .from(visitors)
-      .innerJoin(visitPurposes, eq(visitors.visitPurposeId, visitPurposes.id))
-      .innerJoin(referralSources, eq(visitors.referralSourceId, referralSources.id))
       .orderBy(desc(visitors.visitedAt))
-      .limit(6),
-    db
-      .select({
-        day: sql<string>`to_char(date_trunc('day', ${visitors.visitedAt} AT TIME ZONE 'Asia/Jakarta'), 'YYYY-MM-DD')`,
-        count: count(),
-      })
-      .from(visitors)
-      .where(gte(visitors.visitedAt, fourteenDaysAgo))
-      .groupBy(sql`date_trunc('day', ${visitors.visitedAt} AT TIME ZONE 'Asia/Jakarta')`),
+      .limit(8),
   ]);
 
-  const trendMap = new Map<string, number>();
-  for (const r of trendRows) {
-    trendMap.set(r.day, r.count);
-  }
+  const map = new Map(daily.map((d) => [d.day, d.n]));
+  const series = Array.from({ length: 30 }, (_, i) => {
+    const key = dayKey(new Date(Date.now() - (29 - i) * 86400_000));
+    return { day: key, n: map.get(key) ?? 0 };
+  });
 
-  const dailyTrend: DailyTrendItem[] = [];
-  for (let i = 13; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(now.getDate() - i);
-    const isoDate = d.toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
-    const shortLabel = new Intl.DateTimeFormat("id-ID", {
-      day: "2-digit",
-      month: "short",
-      timeZone: "Asia/Jakarta",
-    }).format(d);
-
-    dailyTrend.push({
-      date: isoDate,
-      label: shortLabel,
-      count: trendMap.get(isoDate) ?? 0,
-    });
-  }
-
-  const totalSafe = Math.max(1, totalVisitors);
-
-  const purposeDistribution: DistributionItem[] = purposeRows.map((row) => ({
-    label: row.label,
-    count: row.count,
-    percentage: totalVisitors > 0 ? Math.round((row.count / totalSafe) * 100) : 0,
-  }));
-
-  const referralDistribution: DistributionItem[] = referralRows.map((row) => ({
-    label: row.label,
-    count: row.count,
-    percentage: totalVisitors > 0 ? Math.round((row.count / totalSafe) * 100) : 0,
-  }));
-
-  return {
-    totalVisitors,
-    todayVisitors,
-    weekVisitors,
-    monthVisitors,
-    dailyTrend,
-    purposeDistribution,
-    referralDistribution,
-    recentVisitors: recentRows,
-  };
+  return { totals, series, byPurpose, byReferral, recent };
 }

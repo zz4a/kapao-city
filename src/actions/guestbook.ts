@@ -1,243 +1,80 @@
 "use server";
 
-import { headers } from "next/headers";
-import { revalidatePath } from "next/cache";
-import { db } from "@/db";
-import { visitors, visitPurposes, referralSources } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
-import {
-  ALLOWED_IMAGE_MIME_TYPES,
-  detectImageMimeFromBytes,
-  guestbookFieldsSchema,
-} from "@/lib/validations/guestbook";
-import { uploadPrivateVisitorPhoto, deleteCloudinaryAsset } from "@/lib/cloudinary";
-import { checkRateLimit, getClientIpFromHeaders } from "@/lib/rate-limit";
-import { getSiteSettingsMap } from "@/services/public.service";
-import type { ActionResult } from "@/lib/utils";
+import { fail, ok, type ActionResult } from "@/lib/result";
+import { fieldErrors, guestbookSchema } from "@/lib/validations";
+import { clientIp, rateLimit } from "@/lib/rate-limit";
+import { readImageFile } from "@/lib/file-check";
+import { deleteImage, uploadImage } from "@/lib/cloudinary";
+import { getSettings } from "@/services/settings.service";
+import { listTaxonomy } from "@/services/taxonomy.service";
+import { createVisitor } from "@/services/visitor.service";
 
-export interface GuestbookReceipt {
-  visitorId: string;
-  name: string;
-  origin: string;
-  visitedAt: string;
-}
+const round5 = (n: number) => Math.round(n * 1e5) / 1e5; // ±1 m: tidak lebih presisi dari yang diperlukan
 
-export async function createGuestbookEntry(
-  formData: FormData
-): Promise<ActionResult<GuestbookReceipt>> {
-  const headersList = await headers();
-  const clientIp = getClientIpFromHeaders(headersList);
-
-  // Rate limiting: maksimal 8 pengiriman per 15 menit per IP
-  const rl = checkRateLimit(`guestbook:${clientIp}`, 8, 15 * 60 * 1000);
-  if (!rl.allowed) {
-    return {
-      success: false,
-      error: {
-        code: "RATE_LIMITED",
-        message: `Terlalu banyak percobaan pengiriman. Silakan tunggu ${rl.retryAfterSec} detik sebelum mencoba lagi.`,
-      },
-    };
-  }
-
-  // Validasi field teks & koordinat via Zod
-  const rawFields = {
-    name: formData.get("name"),
-    origin: formData.get("origin"),
-    latitude: formData.get("latitude"),
-    longitude: formData.get("longitude"),
-    locationAccuracy: formData.get("locationAccuracy") || null,
-    locationCapturedAt: formData.get("locationCapturedAt"),
-    visitPurposeId: formData.get("visitPurposeId"),
-    otherPurpose: formData.get("otherPurpose") || null,
-    referralSourceId: formData.get("referralSourceId"),
-    otherReferral: formData.get("otherReferral") || null,
-    consentAccepted: formData.get("consentAccepted"),
-  };
-
-  const parsed = guestbookFieldsSchema.safeParse(rawFields);
-  if (!parsed.success) {
-    const fieldErrors: Record<string, string[]> = {};
-    for (const issue of parsed.error.issues) {
-      const key = String(issue.path[0] || "form");
-      fieldErrors[key] = [...(fieldErrors[key] || []), issue.message];
-    }
-    return {
-      success: false,
-      error: {
-        code: "VALIDATION_ERROR",
-        message: parsed.error.issues[0]?.message || "Periksa kembali data formulir Anda.",
-        fieldErrors,
-      },
-    };
-  }
-
-  // Validasi file foto di sisi server
-  const photoEntry = formData.get("photo");
-  if (!(photoEntry instanceof File) || photoEntry.size === 0) {
-    return {
-      success: false,
-      error: {
-        code: "PHOTO_REQUIRED",
-        message: "Foto pengunjung wajib diambil atau diunggah.",
-      },
-    };
-  }
-
-  const settings = await getSiteSettingsMap();
-  const maxBytes = settings.max_visitor_photo_mb * 1024 * 1024;
-  if (photoEntry.size > maxBytes) {
-    return {
-      success: false,
-      error: {
-        code: "PHOTO_TOO_LARGE",
-        message: `Ukuran foto melebihi batas maksimal ${settings.max_visitor_photo_mb} MB.`,
-      },
-    };
-  }
-
-  const arrayBuffer = await photoEntry.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
-  const detectedMime = detectImageMimeFromBytes(buffer);
-
-  if (
-    !detectedMime ||
-    !(ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(detectedMime)
-  ) {
-    return {
-      success: false,
-      error: {
-        code: "INVALID_PHOTO_FORMAT",
-        message: "Format foto tidak didukung. Gunakan file JPG, JPEG, PNG, atau WebP yang valid.",
-      },
-    };
-  }
-
-  // Pastikan purpose & referral aktif di database
-  const [purposeRow] = await db
-    .select()
-    .from(visitPurposes)
-    .where(
-      and(
-        eq(visitPurposes.id, parsed.data.visitPurposeId),
-        eq(visitPurposes.isActive, true)
-      )
-    )
-    .limit(1);
-
-  if (!purposeRow) {
-    return {
-      success: false,
-      error: {
-        code: "INVALID_PURPOSE",
-        message: "Kategori alasan kunjungan tidak tersedia atau sudah dinonaktifkan.",
-      },
-    };
-  }
-
-  if (
-    purposeRow.name.toLowerCase().includes("lainnya") &&
-    (!parsed.data.otherPurpose || parsed.data.otherPurpose.trim().length < 2)
-  ) {
-    return {
-      success: false,
-      error: {
-        code: "OTHER_PURPOSE_REQUIRED",
-        message: "Harap tuliskan alasan kunjungan Anda secara spesifik.",
-      },
-    };
-  }
-
-  const [referralRow] = await db
-    .select()
-    .from(referralSources)
-    .where(
-      and(
-        eq(referralSources.id, parsed.data.referralSourceId),
-        eq(referralSources.isActive, true)
-      )
-    )
-    .limit(1);
-
-  if (!referralRow) {
-    return {
-      success: false,
-      error: {
-        code: "INVALID_REFERRAL",
-        message: "Pilihan sumber informasi tidak tersedia atau sudah dinonaktifkan.",
-      },
-    };
-  }
-
-  if (
-    referralRow.name.toLowerCase().includes("lainnya") &&
-    (!parsed.data.otherReferral || parsed.data.otherReferral.trim().length < 2)
-  ) {
-    return {
-      success: false,
-      error: {
-        code: "OTHER_REFERRAL_REQUIRED",
-        message: "Harap tuliskan sumber informasi Anda secara spesifik.",
-      },
-    };
-  }
-
-  // Upload foto privat ke Cloudinary + kompensasi jika insert DB gagal
-  let uploadedPublicId = "";
+export async function submitGuestbook(fd: FormData): Promise<ActionResult> {
   try {
-    const uploaded = await uploadPrivateVisitorPhoto(buffer);
-    uploadedPublicId = uploaded.publicId;
+    const ip = await clientIp();
+    const rl = rateLimit(`guestbook:${ip}`, 6, 10 * 60_000);
+    if (!rl.allowed) return fail("RATE_LIMIT", `Terlalu banyak pengiriman. Coba lagi dalam ${Math.ceil(rl.retryAfterSec / 60)} menit.`);
 
-    const now = new Date();
-    const [inserted] = await db
-      .insert(visitors)
-      .values({
-        name: parsed.data.name,
-        origin: parsed.data.origin,
-        photoUrl: uploaded.secureUrl,
-        photoPublicId: uploaded.publicId,
-        latitude: parsed.data.latitude,
-        longitude: parsed.data.longitude,
-        locationAccuracy: parsed.data.locationAccuracy ?? null,
-        locationCapturedAt: new Date(parsed.data.locationCapturedAt),
-        visitPurposeId: parsed.data.visitPurposeId,
-        referralSourceId: parsed.data.referralSourceId,
-        otherPurpose: parsed.data.otherPurpose || null,
-        otherReferral: parsed.data.otherReferral || null,
-        visitedAt: now,
-        consentAt: now,
-      })
-      .returning({
-        id: visitors.id,
-        name: visitors.name,
-        origin: visitors.origin,
-        visitedAt: visitors.visitedAt,
-      });
+    const raw = Object.fromEntries([...fd.entries()].filter(([, v]) => typeof v === "string"));
+    const parsed = guestbookSchema.safeParse(raw);
+    if (!parsed.success) return fail("VALIDATION", "Periksa kembali isian formulir.", fieldErrors(parsed.error));
+    const v = parsed.data;
+    if (v.website) return ok(); // honeypot terisi: bot, abaikan diam-diam
 
-    revalidatePath("/admin/dashboard");
-    revalidatePath("/admin/visitors");
+    const captured = new Date(v.capturedAt).getTime();
+    const age = Date.now() - captured;
+    if (Number.isNaN(captured) || age > 60 * 60_000 || age < -5 * 60_000)
+      return fail("LOCATION_STALE", "Lokasi sudah kedaluwarsa. Ambil lokasi terbaru lalu kirim kembali.", { location: "Ambil ulang lokasi." });
 
-    return {
-      success: true,
-      data: {
-        visitorId: inserted.id,
-        name: inserted.name,
-        origin: inserted.origin,
-        visitedAt: inserted.visitedAt.toISOString(),
-      },
-    };
-  } catch (err) {
-    if (uploadedPublicId) {
-      await deleteCloudinaryAsset(uploadedPublicId, "authenticated");
+    const [settings, purposes, referrals] = await Promise.all([getSettings(), listTaxonomy("purpose", true), listTaxonomy("referral", true)]);
+    const purpose = purposes.find((p) => p.id === v.visitPurposeId);
+    const referral = referrals.find((p) => p.id === v.referralSourceId);
+    if (!purpose) return fail("VALIDATION", "Alasan kunjungan tidak valid.", { visitPurposeId: "Pilih alasan kunjungan." });
+    if (!referral) return fail("VALIDATION", "Sumber informasi tidak valid.", { referralSourceId: "Pilih sumber informasi." });
+    if (purpose.requiresDetail && !v.otherPurpose) return fail("VALIDATION", "Jelaskan alasan kunjungan Anda.", { otherPurpose: "Wajib diisi." });
+    if (referral.requiresDetail && !v.otherReferral) return fail("VALIDATION", "Jelaskan sumber informasi Anda.", { otherReferral: "Wajib diisi." });
+
+    const file = fd.get("photo");
+    const img = await readImageFile(file as File, settings.preferences.maxVisitorPhotoMb);
+    if (!img.ok) return fail("PHOTO_INVALID", img.error, { photo: img.error });
+
+    let uploaded: { url: string; publicId: string };
+    try {
+      uploaded = await uploadImage(img.buffer, "visitor");
+    } catch (e) {
+      console.error("[guestbook] upload gagal", e);
+      return fail("UPLOAD_FAILED", "Foto gagal diunggah. Periksa koneksi lalu coba lagi.");
     }
-    console.error("Gagal menyimpan kunjungan guestbook:", err);
-    return {
-      success: false,
-      error: {
-        code: "SUBMISSION_FAILED",
-        message:
-          "Terjadi gangguan saat menyimpan catatan kunjungan Anda. Silakan periksa koneksi dan coba kembali.",
-      },
-    };
+
+    try {
+      const { created } = await createVisitor({
+        name: v.name,
+        origin: v.origin,
+        photoUrl: uploaded.url,
+        photoPublicId: uploaded.publicId,
+        latitude: round5(v.latitude),
+        longitude: round5(v.longitude),
+        locationAccuracy: v.accuracy ?? null,
+        locationCapturedAt: new Date(captured),
+        visitPurposeId: purpose.id,
+        referralSourceId: referral.id,
+        otherPurpose: purpose.requiresDetail ? v.otherPurpose : null,
+        otherReferral: referral.requiresDetail ? v.otherReferral : null,
+        consentAt: new Date(),
+        submissionKey: v.submissionKey,
+      });
+      // Kiriman ganda dengan kunci sama: data sudah ada, buang unggahan duplikat.
+      if (!created) await deleteImage(uploaded.publicId, "visitor");
+    } catch (e) {
+      console.error("[guestbook] simpan gagal", e);
+      await deleteImage(uploaded.publicId, "visitor"); // kompensasi agar tidak ada file yatim
+      return fail("DB_ERROR", "Data belum tersimpan karena gangguan server. Silakan coba lagi.");
+    }
+    return ok(undefined, "Kunjungan berhasil dicatat.");
+  } catch (e) {
+    console.error("[guestbook]", e);
+    return fail("SERVER_ERROR", "Terjadi gangguan pada server. Coba lagi sebentar lagi.");
   }
 }

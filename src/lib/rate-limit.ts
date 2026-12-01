@@ -1,41 +1,25 @@
 import "server-only";
+import { headers } from "next/headers";
 
-interface RateRecord {
-  count: number;
-  resetAt: number;
-}
+/**
+ * Rate limiter in-memory (per instance serverless). Cukup untuk menahan spam dasar;
+ * untuk lalu lintas tinggi ganti dengan penyimpanan terdistribusi (mis. Upstash Redis).
+ */
+const buckets = new Map<string, { count: number; reset: number }>();
 
-const store = new Map<string, RateRecord>();
-
-export function checkRateLimit(
-  key: string,
-  limit: number,
-  windowMs: number
-): { allowed: boolean; retryAfterSec: number } {
+export function rateLimit(key: string, limit: number, windowMs: number) {
   const now = Date.now();
-  const existing = store.get(key);
-
-  if (!existing || now > existing.resetAt) {
-    store.set(key, { count: 1, resetAt: now + windowMs });
+  if (buckets.size > 5000) for (const [k, v] of buckets) if (v.reset < now) buckets.delete(k);
+  const b = buckets.get(key);
+  if (!b || b.reset < now) {
+    buckets.set(key, { count: 1, reset: now + windowMs });
     return { allowed: true, retryAfterSec: 0 };
   }
-
-  if (existing.count >= limit) {
-    return {
-      allowed: false,
-      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
-    };
-  }
-
-  existing.count += 1;
-  store.set(key, existing);
-  return { allowed: true, retryAfterSec: 0 };
+  b.count += 1;
+  return { allowed: b.count <= limit, retryAfterSec: Math.ceil((b.reset - now) / 1000) };
 }
 
-export function getClientIpFromHeaders(headersList: Headers): string {
-  const forwarded = headersList.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0]?.trim() || "unknown";
-  }
-  return headersList.get("x-real-ip") || "unknown";
+export async function clientIp() {
+  const h = await headers();
+  return h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip") || "unknown";
 }
